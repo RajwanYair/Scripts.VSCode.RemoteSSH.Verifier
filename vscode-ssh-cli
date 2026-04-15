@@ -1,0 +1,1898 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+VSCode Remote SSH Manager - Consolidated CLI Tool
+
+A single-file CLI tool for managing VSCode Remote SSH connections.
+Handles platform detection, VSCode server installation, SSH configuration,
+and workspace management across Windows, Linux, macOS, and WSL.
+
+Version: 3.0.0
+License: MIT
+
+Usage:
+    vscode-ssh-cli check-all [host]      # Run all checks on all hosts or specific host
+    vscode-ssh-cli check-running [host]  # Check for ACTIVE VSCode server processes
+    vscode-ssh-cli test <host>           # Test SSH connection
+    vscode-ssh-cli detect <host>         # Detect platform information  
+    vscode-ssh-cli install <host>        # Install VSCode server
+    vscode-ssh-cli verify <host>         # Verify VSCode server installation
+    vscode-ssh-cli verify-all            # Verify all hosts
+    vscode-ssh-cli list-hosts            # List configured hosts
+    vscode-ssh-cli list-keys             # List SSH keys
+    vscode-ssh-cli setup-workspace <host> # Setup workspace dirs
+    vscode-ssh-cli check-symlinks <host>  # Check symlink status
+    vscode-ssh-cli update-settings <host|all|show> # Update/show VSCode settings
+    vscode-ssh-cli copy-key-to-host <host> [key] # Copy SSH key
+    vscode-ssh-cli copy-keys-to-wsl      # Copy keys to WSL
+    vscode-ssh-cli sync-config-to-wsl    # Sync SSH config to WSL
+    vscode-ssh-cli --help                # Show help
+    vscode-ssh-cli --version             # Show version
+
+Configuration:
+    Config file: ./config.yaml (or specify with --config)
+    
+Example config.yaml:
+    workspace:
+      default_base_path: /nfs/site/disks
+      workspace_dir_pattern: "{user}_wa"
+    
+    vscode:
+      settings_path_windows: "%APPDATA%/Code/User/settings.json"
+      settings_path_linux: "~/.config/Code/User/settings.json"
+      
+    legacy_servers:
+      glibc_2_22:
+        commit_id: "0ee08df0cf4527e40edc9aa28f4b5bd38bbff2b2"
+        version: "1.85.1"
+        node_version: "v18.15.0"
+"""
+
+import sys
+import os
+import argparse
+import subprocess
+import json
+import re
+import platform
+import signal
+import atexit
+from pathlib import Path
+from typing import Dict, List, Optional, Any, Tuple
+from dataclasses import dataclass
+
+# Fix Windows console encoding
+if sys.platform == 'win32':
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+        sys.stderr.reconfigure(encoding='utf-8')
+    except AttributeError:
+        pass
+    os.system('chcp 65001 >nul 2>&1')
+
+# Version
+VERSION = "3.0.0"
+
+# Global configuration
+CONFIG = {}
+
+
+# ============================================================================
+# ANSI Color Output
+# ============================================================================
+
+class Colors:
+    """ANSI color codes for terminal output"""
+    RESET = '\033[0m'
+    BOLD = '\033[1m'
+    RED = '\033[91m'
+    GREEN = '\033[92m'
+    YELLOW = '\033[93m'
+    BLUE = '\033[94m'
+    MAGENTA = '\033[95m'
+    CYAN = '\033[96m'
+    
+    @staticmethod
+    def disable():
+        """Disable colors for non-TTY or Windows without ANSI support"""
+        Colors.RESET = ''
+        Colors.BOLD = ''
+        Colors.RED = ''
+        Colors.GREEN = ''
+        Colors.YELLOW = ''
+        Colors.BLUE = ''
+        Colors.MAGENTA = ''
+        Colors.CYAN = ''
+
+
+def print_info(msg: str):
+    """Print info message in cyan"""
+    print(f"{Colors.CYAN}{msg}{Colors.RESET}")
+
+
+def print_success(msg: str):
+    """Print success message in green"""
+    print(f"{Colors.GREEN}✓ {msg}{Colors.RESET}")
+
+
+def print_error(msg: str):
+    """Print error message in red"""
+    print(f"{Colors.RED}✗ {msg}{Colors.RESET}", file=sys.stderr)
+
+
+def print_warning(msg: str):
+    """Print warning message in yellow"""
+    print(f"{Colors.YELLOW}⚠ {msg}{Colors.RESET}")
+
+
+# ============================================================================
+# Configuration Management
+# ============================================================================
+
+DEFAULT_CONFIG = {
+    'workspace': {
+        'default_base_path': '/nfs/site/disks',
+        'workspace_dir_pattern': '{user}_wa',
+    },
+    'vscode': {
+        'settings_path_windows': '%APPDATA%/Code/User/settings.json',
+        'settings_path_linux': '~/.config/Code/User/settings.json',
+        'settings_path_macos': '~/Library/Application Support/Code/User/settings.json',
+    },
+    'legacy_servers': {
+        'glibc_2_22': {
+            'commit_id': '0ee08df0cf4527e40edc9aa28f4b5bd38bbff2b2',
+            'version': '1.85.1',
+            'node_version': 'v18.15.0',
+            'download_url': 'https://update.code.visualstudio.com/commit:{commit_id}/server-linux-x64/stable'
+        }
+    }
+}
+
+
+def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Load configuration from YAML file or use defaults"""
+    global CONFIG
+    
+    # Start with defaults
+    CONFIG = DEFAULT_CONFIG.copy()
+    
+    # Try to load from file
+    if config_path is None:
+        config_path = Path(__file__).parent / "config.yaml"
+    
+    if config_path.exists():
+        try:
+            import yaml
+            with open(config_path, 'r') as f:
+                user_config = yaml.safe_load(f) or {}
+                # Merge with defaults
+                CONFIG.update(user_config)
+                print_success(f"Loaded config from {config_path}")
+        except ImportError:
+            print_warning("PyYAML not installed, using default config")
+        except Exception as e:
+            print_warning(f"Failed to load config: {e}, using defaults")
+    
+    return CONFIG
+
+
+# ============================================================================
+# Signal Handling
+# ============================================================================
+
+class GracefulShutdown:
+    """Handle graceful shutdown on SIGTERM/SIGINT"""
+    
+    def __init__(self):
+        self.is_shutting_down = False
+        signal.signal(signal.SIGTERM, self.shutdown)
+        signal.signal(signal.SIGINT, self.shutdown)
+        atexit.register(self.cleanup)
+    
+    def shutdown(self, signum, frame):
+        """Handle shutdown signal"""
+        if self.is_shutting_down:
+            print("\nForce exit!")
+            sys.exit(1)
+        
+        self.is_shutting_down = True
+        print("\n\nShutting down gracefully...")
+        self.cleanup()
+        sys.exit(0)
+    
+    def cleanup(self):
+        """Cleanup resources"""
+        pass
+
+
+# ============================================================================
+# SSH Configuration Parser
+# ============================================================================
+
+@dataclass
+class SSHHost:
+    """SSH host configuration"""
+    name: str
+    hostname: str
+    user: str
+    port: int = 22
+    identity_file: Optional[str] = None
+
+
+class SSHConfigParser:
+    """Parse SSH config file"""
+    
+    def __init__(self, config_path: Optional[Path] = None):
+        if config_path is None:
+            config_path = Path.home() / ".ssh" / "config"
+        self.config_path = config_path
+        self.hosts: List[SSHHost] = []
+    
+    def parse(self) -> List[SSHHost]:
+        """Parse SSH config and return list of hosts"""
+        if not self.config_path.exists():
+            print_warning(f"SSH config not found: {self.config_path}")
+            return []
+        
+        self.hosts = []
+        current_host = {}
+        
+        with open(self.config_path, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                
+                if line.lower().startswith('host '):
+                    if current_host.get('name'):
+                        self._add_host(current_host)
+                    current_host = {'name': line.split(None, 1)[1]}
+                elif current_host and ' ' in line:
+                    key, value = line.split(None, 1)
+                    key = key.lower()
+                    if key == 'hostname':
+                        current_host['hostname'] = value
+                    elif key == 'user':
+                        current_host['user'] = value
+                    elif key == 'port':
+                        current_host['port'] = int(value)
+                    elif key == 'identityfile':
+                        current_host['identity_file'] = value
+        
+        if current_host.get('name'):
+            self._add_host(current_host)
+        
+        return self.hosts
+    
+    def _add_host(self, host_dict: Dict[str, Any]):
+        """Add host to list"""
+        if host_dict.get('hostname') and host_dict.get('user'):
+            self.hosts.append(SSHHost(
+                name=host_dict['name'],
+                hostname=host_dict['hostname'],
+                user=host_dict['user'],
+                port=host_dict.get('port', 22),
+                identity_file=host_dict.get('identity_file')
+            ))
+
+
+# ============================================================================
+# SSH Manager
+# ============================================================================
+
+class SSHManager:
+    """Manage SSH connections and operations"""
+    
+    def __init__(self):
+        self.hosts = SSHConfigParser().parse()
+    
+    def get_host(self, name: str) -> Optional[SSHHost]:
+        """Get host by name"""
+        for host in self.hosts:
+            if host.name == name:
+                return host
+        return None
+    
+    def test_connection(self, host: SSHHost) -> bool:
+        """Test SSH connection to host"""
+        try:
+            result = subprocess.run(
+                ['ssh', '-o', 'ConnectTimeout=10', '-o', 'BatchMode=yes',
+                 f'{host.user}@{host.hostname}', 'echo', 'OK'],
+                capture_output=True,
+                text=True,
+                timeout=15
+            )
+            return result.returncode == 0 and 'OK' in result.stdout
+        except Exception as e:
+            print_error(f"Connection test failed: {e}")
+            return False
+    
+    def run_command(self, host: SSHHost, command: str, timeout: int = 30, force_bash: bool = False) -> Tuple[int, str, str]:
+        """Run command on remote host"""
+        try:
+            # If force_bash, wrap command in bash -c
+            # For multi-line scripts, use base64 encoding
+            if force_bash and not command.strip().startswith('/bin/bash'):
+                if '\n' in command:
+                    # Multi-line script - use base64
+                    import base64
+                    script_b64 = base64.b64encode(command.encode()).decode()
+                    command = f'echo {script_b64} | base64 -d | /bin/bash'
+                else:
+                    # Single line - use bash -c
+                    command = f'/bin/bash -c {command!r}'
+            
+            result = subprocess.run(
+                ['ssh', f'{host.user}@{host.hostname}', command],
+                capture_output=True,
+                text=True,
+                timeout=timeout
+            )
+            return result.returncode, result.stdout, result.stderr
+        except subprocess.TimeoutExpired:
+            return -1, '', 'Command timed out'
+        except Exception as e:
+            return -1, '', str(e)
+
+
+# ============================================================================
+# Platform Detector
+# ============================================================================
+
+@dataclass
+class PlatformInfo:
+    """Platform information"""
+    os_name: str
+    os_version: str
+    glibc_version: str
+    architecture: str
+    kernel: str
+    home: str
+    shell: str
+    disk_available: str
+    vscode_servers: int = 0
+
+
+class PlatformDetector:
+    """Detect platform information on remote host"""
+    
+    def __init__(self, ssh_manager: SSHManager):
+        self.ssh_manager = ssh_manager
+    
+    def detect(self, host: SSHHost) -> Optional[PlatformInfo]:
+        """Detect platform information"""
+        # Use base64 to avoid any quoting issues
+        script = '''if [ -f /etc/redhat-release ]; then
+  cat /etc/redhat-release | head -1
+  ldd --version 2>/dev/null | head -n1 | awk '{print $(NF)}'
+  uname -m
+  uname -r
+  echo $HOME
+  echo $SHELL
+  df -h $HOME 2>/dev/null | tail -1 | awk '{print $(4)}'
+  find ~/.vscode-server/bin -maxdepth 1 -type d 2>/dev/null | tail -n +2 | wc -l
+elif [ -f /etc/os-release ]; then
+  grep "^NAME=" /etc/os-release | cut -d= -f2 | tr -d '"'
+  grep "^VERSION=" /etc/os-release | cut -d= -f2 | tr -d '"'
+  ldd --version 2>/dev/null | head -n1 | awk '{print $(NF)}'
+  uname -m
+  uname -r
+  echo $HOME
+  echo $SHELL
+  df -h $HOME 2>/dev/null | tail -1 | awk '{print $(4)}'
+  find ~/.vscode-server/bin -maxdepth 1 -type d 2>/dev/null | tail -n +2 | wc -l
+else
+  uname -s
+  uname -r
+  ldd --version 2>/dev/null | head -n1 | awk '{print $(NF)}'
+  uname -m
+  uname -r
+  echo $HOME
+  echo $SHELL
+  df -h $HOME 2>/dev/null | tail -1 | awk '{print $(4)}'
+  find ~/.vscode-server/bin -maxdepth 1 -type d 2>/dev/null | tail -n +2 | wc -l
+fi'''
+        
+        import base64
+        script_b64 = base64.b64encode(script.encode()).decode()
+        detection_cmd = f'echo {script_b64} | base64 -d | /bin/bash'
+        
+        returncode, stdout, stderr = self.ssh_manager.run_command(host, detection_cmd, timeout=60)
+        
+        if returncode != 0:
+            print_error(f"Platform detection failed: {stderr}")
+            return None
+        
+        # Debug: show what we got
+        if not stdout.strip():
+            print_warning(f"No output from detection script. stderr: {stderr[:200]}")
+            return None
+        
+        # Parse line-based output
+        # Expected order: OS_NAME, OS_VERSION, GLIBC, ARCH, KERNEL, HOME, SHELL, DISK, VSCODE_SERVERS
+        lines = [l.strip() for l in stdout.strip().split('\n') if l.strip()]
+        if len(lines) < 8:
+            print_warning(f"Incomplete output: got {len(lines)} lines, expected 8+")
+            # Continue anyway with what we have
+        
+        try:
+            return PlatformInfo(
+                os_name=lines[0] if len(lines) > 0 else 'Unknown',
+                os_version=lines[1] if len(lines) > 1 else 'Unknown',
+                glibc_version=lines[2] if len(lines) > 2 else 'Unknown',
+                architecture=lines[3] if len(lines) > 3 else 'Unknown',
+                kernel=lines[4] if len(lines) > 4 else 'Unknown',
+                home=lines[5] if len(lines) > 5 else 'Unknown',
+                shell=lines[6] if len(lines) > 6 else 'Unknown',
+                disk_available=lines[7] if len(lines) > 7 else 'Unknown',
+                vscode_servers=int(lines[8]) if len(lines) > 8 and lines[8].isdigit() else 0
+            )
+        except Exception as e:
+            print_error(f"Failed to parse platform info: {e}")
+            print_warning(f"Output was: {stdout[:500]}")
+            return None
+
+
+# ============================================================================
+# VSCode Server Manager
+# ============================================================================
+
+class VSCodeServerManager:
+    """Manage VSCode server installation and verification"""
+    
+    def __init__(self, ssh_manager: SSHManager, platform_detector: PlatformDetector):
+        self.ssh_manager = ssh_manager
+        self.platform_detector = platform_detector
+    
+    def get_commit_id(self) -> str:
+        """Get VSCode commit ID from local installation"""
+        if platform.system() == 'Windows':
+            vscode_path = Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs' / 'Microsoft VS Code' / 'resources' / 'app' / 'product.json'
+        elif platform.system() == 'Darwin':
+            vscode_path = Path('/Applications/Visual Studio Code.app/Contents/Resources/app/product.json')
+        else:
+            vscode_path = Path('/usr/share/code/resources/app/product.json')
+        
+        if vscode_path.exists():
+            try:
+                with open(vscode_path, 'r') as f:
+                    product = json.load(f)
+                    return product.get('commit', '')
+            except:
+                pass
+        
+        # Fallback to legacy server commit ID
+        return CONFIG['legacy_servers']['glibc_2_22']['commit_id']
+    
+    def install_server(self, host: SSHHost, platform_info: Optional[PlatformInfo] = None) -> bool:
+        """Install VSCode server on host"""
+        if platform_info is None:
+            platform_info = self.platform_detector.detect(host)
+            if platform_info is None:
+                return False
+        
+        # Determine which server version to use
+        commit_id = self.get_commit_id()
+        
+        # Check if GLIBC is too old
+        if platform_info.glibc_version.startswith('2.'):
+            glibc_minor = int(platform_info.glibc_version.split('.')[1])
+            if glibc_minor < 28:
+                # Use legacy server
+                commit_id = CONFIG['legacy_servers']['glibc_2_22']['commit_id']
+                print_warning(f"Using legacy server for GLIBC {platform_info.glibc_version}")
+        
+        print_info(f"Installing VSCode server {commit_id}...")
+        
+        # Create installation directory
+        install_dir = f"~/.vscode-server/bin/{commit_id}"
+        returncode, _, _ = self.ssh_manager.run_command(host, f"mkdir -p {install_dir}", force_bash=True)
+        
+        if returncode != 0:
+            print_error("Failed to create installation directory")
+            return False
+        
+        # Download and install server
+        download_url = f"https://update.code.visualstudio.com/commit:{commit_id}/server-linux-x64/stable"
+        install_script = f"""
+cd {install_dir}
+if [ ! -f "node" ]; then
+    wget -q --show-progress {download_url} -O vscode-server.tar.gz || curl -# -L {download_url} -o vscode-server.tar.gz
+    tar -xzf vscode-server.tar.gz --strip-components=1
+    chmod +x node bin/code-server
+    rm vscode-server.tar.gz
+    echo "Server installed successfully"
+else
+    echo "Server already installed"
+fi
+"""
+        
+        returncode, stdout, stderr = self.ssh_manager.run_command(host, install_script, timeout=300, force_bash=True)
+        
+        if returncode == 0:
+            print_success("VSCode server installed successfully")
+            print(stdout)
+            return True
+        else:
+            print_error(f"Installation failed: {stderr}")
+            return False
+    
+    def verify_server(self, host: SSHHost) -> bool:
+        """Verify VSCode server installation - check all servers and their node binaries"""
+        returncode, stdout, stderr = self.ssh_manager.run_command(
+            host,
+            "find ~/.vscode-server/bin -maxdepth 2 -name 'node' 2>/dev/null",
+            force_bash=True
+        )
+        
+        if returncode == 0 and stdout.strip():
+            servers = stdout.strip().split('\n')
+            print_success(f"Found {len(servers)} VSCode server(s)")
+            
+            all_healthy = True
+            for server_path in servers:
+                # Check if node is executable and get version
+                check_cmd = f"test -x {server_path} && {server_path} --version 2>/dev/null || echo 'FAILED'"
+                ret, out, _ = self.ssh_manager.run_command(host, check_cmd, force_bash=True)
+                
+                if ret == 0 and out.strip() and out.strip() != 'FAILED':
+                    version = out.strip()
+                    print(f"  {server_path} ({version}) ✓")
+                else:
+                    print(f"  {server_path} ✗ NOT EXECUTABLE")
+                    all_healthy = False
+            
+            return all_healthy
+        else:
+            print_warning("No VSCode servers found")
+            return False
+    
+    def check_node_binary(self, host: SSHHost) -> Dict[str, Any]:
+        """Check all node binaries health on remote host"""
+        result = {
+            'healthy': False,
+            'servers': [],
+            'total_servers': 0,
+            'healthy_servers': 0,
+            'error': None
+        }
+        
+        # Find all node binaries (including symlinks)
+        cmd = "find ~/.vscode-server/bin -maxdepth 2 -name 'node' 2>/dev/null"
+        returncode, stdout, stderr = self.ssh_manager.run_command(host, cmd, force_bash=True)
+        
+        if returncode != 0 or not stdout.strip():
+            result['error'] = 'No node binaries found'
+            return result
+        
+        node_paths = stdout.strip().split('\n')
+        result['total_servers'] = len(node_paths)
+        
+        # Check each node binary
+        for node_path in node_paths:
+            server_info = {
+                'path': node_path,
+                'executable': False,
+                'version': None,
+                'healthy': False
+            }
+            
+            # Check if executable
+            cmd = f"test -x {node_path} && echo 'yes' || echo 'no'"
+            returncode, stdout, _ = self.ssh_manager.run_command(host, cmd, force_bash=True)
+            server_info['executable'] = stdout.strip() == 'yes'
+            
+            # Get version if executable
+            if server_info['executable']:
+                cmd = f"{node_path} --version 2>/dev/null"
+                returncode, stdout, _ = self.ssh_manager.run_command(host, cmd, force_bash=True)
+                if returncode == 0 and stdout.strip():
+                    server_info['version'] = stdout.strip()
+                    server_info['healthy'] = True
+                    result['healthy_servers'] += 1
+            
+            result['servers'].append(server_info)
+        
+        result['healthy'] = result['healthy_servers'] == result['total_servers']
+        if not result['healthy']:
+            result['error'] = f"Only {result['healthy_servers']}/{result['total_servers']} servers healthy"
+        
+        return result
+    
+    def cleanup_stale_processes(self, host: SSHHost) -> Tuple[int, str]:
+        """Cleanup stale VSCode server processes"""
+        # Find and kill orphaned processes (older than 1 day with no active connections)
+        cleanup_script = f"""
+# Find stale node processes (VSCode server)
+for pid in $(ps -u {host.user} -o pid,etime,args | grep 'node.*vscode-server' | grep -v grep | awk '{{if ($2 ~ /-/) print $1}}'); do
+    # Check if process has active connections
+    if ! lsof -p $pid 2>/dev/null | grep -q ESTABLISHED; then
+        echo "Killing stale process: $pid"
+        kill $pid 2>/dev/null || true
+    fi
+done
+
+# Clean up old lock files
+find ~/.vscode-server -name '*.lock' -mtime +1 -delete 2>/dev/null || true
+find ~/.vscode-server -name '*.sock' -mtime +1 -delete 2>/dev/null || true
+
+# Clean up old log directories (keep last 10)
+cd ~/.vscode-server/data/logs 2>/dev/null && ls -t | tail -n +11 | xargs rm -rf 2>/dev/null || true
+
+echo "Cleanup complete"
+"""
+        returncode, stdout, stderr = self.ssh_manager.run_command(host, cleanup_script, force_bash=True, timeout=60)
+        return returncode, stdout if returncode == 0 else stderr
+    
+    def test_connection_readiness(self, host: SSHHost) -> Dict[str, Any]:
+        """Test if remote host is ready for VSCode connection"""
+        result = {
+            'ready': False,
+            'node_binary': False,
+            'socket_dir': False,
+            'log_dir': False,
+            'disk_space': None,
+            'issues': []
+        }
+        
+        # Check node binary
+        node_check = self.check_node_binary(host)
+        result['node_binary'] = node_check['healthy']
+        if not node_check['healthy']:
+            result['issues'].append(f"Node binary issue: {node_check.get('error', 'Unknown')}")
+        
+        # Check required directories
+        check_dirs = """
+test -d ~/.vscode-server && echo 'server:ok' || echo 'server:missing'
+test -d ~/.vscode-server/data && echo 'data:ok' || echo 'data:missing'
+test -w ~/.vscode-server && echo 'writable:yes' || echo 'writable:no'
+df -h ~ | tail -1 | awk '{print "disk:" $4}'
+"""
+        returncode, stdout, _ = self.ssh_manager.run_command(host, check_dirs, force_bash=True)
+        
+        if returncode == 0:
+            for line in stdout.strip().split('\n'):
+                if ':' in line:
+                    key, value = line.split(':', 1)
+                    if key == 'server' and value == 'ok':
+                        result['socket_dir'] = True
+                    elif key == 'data' and value == 'ok':
+                        result['log_dir'] = True
+                    elif key == 'writable' and value != 'yes':
+                        result['issues'].append('VSCode server directory not writable')
+                    elif key == 'disk':
+                        result['disk_space'] = value
+        
+        if not result['socket_dir']:
+            result['issues'].append('VSCode server directory missing')
+        if not result['log_dir']:
+            result['issues'].append('VSCode data directory missing')
+        
+        result['ready'] = result['node_binary'] and result['socket_dir'] and result['log_dir']
+        return result
+
+
+# ============================================================================
+# Helper Functions
+# ============================================================================
+
+def get_host_or_all(args: argparse.Namespace, ssh_manager: SSHManager) -> Tuple[Optional[List[SSHHost]], int]:
+    """
+    Helper to get hosts based on args.host value (handles optional host argument).
+    Returns (list_of_hosts, error_code) where error_code is 0 for success, 1 for error.
+    Supports: specific host name, 'all', or None/missing (defaults to all hosts).
+    """
+    host_arg = getattr(args, 'host', 'all') or 'all'
+    
+    # Handle special case for 'show' (used by update-settings)
+    if host_arg.lower() == 'show':
+        return [], 0
+    
+    # If specific host requested
+    if host_arg.lower() != 'all':
+        host = ssh_manager.get_host(host_arg)
+        if host is None:
+            print_error(f"Host '{host_arg}' not found in SSH config")
+            return None, 1
+        return [host], 0
+    
+    # Default to all hosts
+    hosts = ssh_manager.hosts
+    if not hosts:
+        print_warning("No hosts found in SSH config")
+        return None, 1
+    return hosts, 0
+
+
+def init_managers() -> Tuple[SSHManager, PlatformDetector, VSCodeServerManager]:
+    """Initialize common manager objects."""
+    ssh_manager = SSHManager()
+    platform_detector = PlatformDetector(ssh_manager)
+    vscode_manager = VSCodeServerManager(ssh_manager, platform_detector)
+    return ssh_manager, platform_detector, vscode_manager
+
+
+def print_host_header(host: SSHHost) -> None:
+    """Print consistent host header."""
+    print(f"{Colors.BOLD}{host.name}:{Colors.RESET}")
+
+
+def print_summary(label: str, success: int, total: int) -> None:
+    """Print consistent summary with success/total counts."""
+    print(f"{Colors.BOLD}Summary:{Colors.RESET}")
+    print(f"  {label}: {success}/{total}")
+
+
+def print_operation_start(operation: str, hosts: List[SSHHost]) -> None:
+    """Print consistent operation start message."""
+    print_info(f"{operation} on {len(hosts)} host(s)...\n")
+
+
+def process_hosts(hosts: List[SSHHost], operation_name: str, operation_func: callable) -> int:
+    """
+    Generic host processing loop with consistent output.
+    
+    Args:
+        hosts: List of hosts to process
+        operation_name: Name of operation for messages (e.g., "Testing connection")
+        operation_func: Function to call for each host, should return True on success
+    
+    Returns:
+        0 if all succeeded, 1 if any failed
+    """
+    print_operation_start(operation_name, hosts)
+    success_count = 0
+    
+    for host in hosts:
+        print_host_header(host)
+        if operation_func(host):
+            success_count += 1
+        print()
+    
+    return 0 if success_count == len(hosts) else 1
+
+
+# ============================================================================
+# CLI Commands
+# ============================================================================
+
+def cmd_test(args: argparse.Namespace) -> int:
+    """Test SSH connection to host(s)"""
+    ssh_manager, _, _ = init_managers()
+    hosts, err = get_host_or_all(args, ssh_manager)
+    if err:
+        return err
+    
+    print_operation_start("Testing connection", hosts)
+    success_count = 0
+    
+    for host in hosts:
+        print_host_header(host)
+        print(f"  {host.user}@{host.hostname}:{host.port}")
+        if ssh_manager.test_connection(host):
+            print_success("  Connection successful")
+            success_count += 1
+        else:
+            print_error("  Connection failed")
+        print()
+    
+    print_summary("Connected", success_count, len(hosts))
+    return 0 if success_count == len(hosts) else 1
+
+
+def cmd_detect(args: argparse.Namespace) -> int:
+    """Detect platform information for host(s)"""
+    ssh_manager, platform_detector, _ = init_managers()
+    hosts, err = get_host_or_all(args, ssh_manager)
+    if err:
+        return err
+    
+    print_operation_start("Detecting platform", hosts)
+    success_count = 0
+    
+    for host in hosts:
+        print_host_header(host)
+        info = platform_detector.detect(host)
+        
+        if info:
+            print_success("  Platform detected:")
+            print(f"    OS: {info.os_name} {info.os_version}")
+            print(f"    GLIBC: {info.glibc_version}")
+            print(f"    Architecture: {info.architecture}")
+            print(f"    Kernel: {info.kernel}")
+            print(f"    Home: {info.home}")
+            print(f"    Shell: {info.shell}")
+            print(f"    Disk Available: {info.disk_available}")
+            print(f"    Installed VSCode Servers: {info.vscode_servers}")
+            success_count += 1
+        else:
+            print_error("  Platform detection failed")
+        print()
+    
+    print_summary("Detected", success_count, len(hosts))
+    return 0 if success_count == len(hosts) else 1
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    """Install VSCode server on host(s)"""
+    ssh_manager, platform_detector, vscode_manager = init_managers()
+    hosts, err = get_host_or_all(args, ssh_manager)
+    if err:
+        return err
+    
+    print_operation_start("Installing VSCode server", hosts)
+    success_count = 0
+    
+    for host in hosts:
+        print_host_header(host)
+        if vscode_manager.install_server(host):
+            success_count += 1
+        print()
+    
+    print_summary("Installed", success_count, len(hosts))
+    return 0 if success_count == len(hosts) else 1
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    """Verify VSCode server installation on host(s)"""
+    ssh_manager, platform_detector, vscode_manager = init_managers()
+    hosts, err = get_host_or_all(args, ssh_manager)
+    if err:
+        return err
+    
+    print_operation_start("Verifying VSCode server", hosts)
+    success_count = 0
+    
+    for host in hosts:
+        print_host_header(host)
+        if vscode_manager.verify_server(host):
+            success_count += 1
+        print()
+    
+    print_summary("Verified", success_count, len(hosts))
+    return 0 if success_count == len(hosts) else 1
+
+
+def cmd_test_readiness(args: argparse.Namespace) -> int:
+    """Test if host is ready for VSCode connection"""
+    ssh_manager, platform_detector, vscode_manager = init_managers()
+    hosts, err = get_host_or_all(args, ssh_manager)
+    if err:
+        return err
+    
+    print_operation_start("Testing connection readiness", hosts)
+    ready_count = 0
+    
+    for host in hosts:
+        print_host_header(host)
+        result = vscode_manager.test_connection_readiness(host)
+        
+        if result['ready']:
+            ready_count += 1
+            print_success(f"  Ready for VSCode connection")
+            print(f"    Node binary: ✓")
+            print(f"    Server directory: ✓")
+            print(f"    Data directory: ✓")
+            if result['disk_space']:
+                print(f"    Disk space: {result['disk_space']} available")
+        else:
+            print_error(f"  Not ready for connection")
+            print(f"    Node binary: {'✓' if result['node_binary'] else '✗'}")
+            print(f"    Server directory: {'✓' if result['socket_dir'] else '✗'}")
+            print(f"    Data directory: {'✓' if result['log_dir'] else '✗'}")
+            if result['issues']:
+                print(f"    Issues:")
+                for issue in result['issues']:
+                    print(f"      - {issue}")
+        print()
+    
+    print_summary("Hosts ready", ready_count, len(hosts))
+    return 0 if ready_count == len(hosts) else 1
+
+
+def cmd_cleanup_servers(args: argparse.Namespace) -> int:
+    """Cleanup stale VSCode server processes and files"""
+    ssh_manager, platform_detector, vscode_manager = init_managers()
+    hosts, err = get_host_or_all(args, ssh_manager)
+    if err:
+        return err
+    
+    print_operation_start("Cleaning up VSCode servers", hosts)
+    success_count = 0
+    
+    for host in hosts:
+        print_host_header(host)
+        returncode, output = vscode_manager.cleanup_stale_processes(host)
+        
+        if returncode == 0:
+            success_count += 1
+            print_success("  Cleanup complete")
+            if output.strip():
+                for line in output.strip().split('\n'):
+                    if line.strip():
+                        print(f"    {line}")
+        else:
+            print_error(f"  Cleanup failed: {output}")
+        print()
+    
+    print_summary("Cleaned", success_count, len(hosts))
+    return 0 if success_count == len(hosts) else 1
+
+
+def cmd_check_node(args: argparse.Namespace) -> int:
+    """Check node binary health on host(s)"""
+    ssh_manager, platform_detector, vscode_manager = init_managers()
+    hosts, err = get_host_or_all(args, ssh_manager)
+    if err:
+        return err
+    
+    print_operation_start("Checking node binaries", hosts)
+    fully_healthy = 0
+    
+    for host in hosts:
+        print_host_header(host)
+        result = vscode_manager.check_node_binary(host)
+        
+        if not result['servers']:
+            print_error(f"  No VSCode servers found")
+            print(f"    Error: {result.get('error', 'Unknown')}")
+        else:
+            print(f"  Found {result['total_servers']} VSCode server(s)")
+            
+            for i, server in enumerate(result['servers'], 1):
+                if server['healthy']:
+                    print_success(f"    Server {i}: {server['path']}")
+                    print(f"      Version: {server['version']}")
+                    print(f"      Executable: ✓")
+                else:
+                    print_error(f"    Server {i}: {server['path']}")
+                    if server['executable']:
+                        print(f"      Executable: ✓")
+                        print(f"      Version check: ✗ FAILED")
+                    else:
+                        print(f"      Executable: ✗ NOT EXECUTABLE")
+            
+            if result['healthy']:
+                print_success(f"  All {result['total_servers']} server(s) healthy")
+                fully_healthy += 1
+            else:
+                print_warning(f"  Only {result['healthy_servers']}/{result['total_servers']} server(s) healthy")
+        print()
+    
+    print_summary("Fully healthy hosts", fully_healthy, len(hosts))
+    return 0 if fully_healthy == len(hosts) else 1
+
+
+def cmd_check_running(args: argparse.Namespace) -> int:
+    """Check for running VSCode server processes on host(s)"""
+    ssh_manager, _, _ = init_managers()
+    hosts, err = get_host_or_all(args, ssh_manager)
+    if err:
+        return err
+    
+    print_operation_start("Checking running VSCode servers", hosts)
+    total_running = 0
+    hosts_with_servers = 0
+    
+    for host in hosts:
+        print_host_header(host)
+        
+        # Check for running VSCode server processes (only for this user)
+        check_cmd = f"ps -u {host.user} | grep -E 'node.*(vscode-server|code-server)' | grep -v grep | wc -l"
+        returncode, stdout, stderr = ssh_manager.run_command(host, check_cmd, force_bash=True)
+        
+        if returncode == 0 and stdout.strip().isdigit():
+            count = int(stdout.strip())
+            total_running += count
+            
+            if count > 0:
+                hosts_with_servers += 1
+                print_success(f"  {count} VSCode server process(es) running (for user {host.user})")
+                
+                # Get details of running processes
+                detail_cmd = f"ps -u {host.user} -o pid,args | grep -E 'node.*(vscode-server|code-server)' | grep -v grep | head -10"
+                ret, out, _ = ssh_manager.run_command(host, detail_cmd, force_bash=True, timeout=10)
+                
+                if ret == 0 and out.strip():
+                    lines = out.strip().split('\n')
+                    for line in lines[:5]:  # Show first 5 processes
+                        parts = line.split(None, 1)
+                        if len(parts) >= 2:
+                            pid = parts[0]
+                            cmd = parts[1]
+                            # Extract key info
+                            if 'server-main.js' in cmd:
+                                print(f"    [PID {pid}] Main server")
+                            elif 'extensionHost' in cmd:
+                                print(f"    [PID {pid}] Extension host")
+                            elif 'ptyHost' in cmd:
+                                print(f"    [PID {pid}] Terminal host")
+                            elif 'fileWatcher' in cmd:
+                                print(f"    [PID {pid}] File watcher")
+                            else:
+                                # Extract commit ID if present
+                                import re
+                                match = re.search(r'/([a-f0-9]{40})/', cmd)
+                                if match:
+                                    commit = match.group(1)[:12]
+                                    print(f"    [PID {pid}] Extension ({commit}...)")
+                                else:
+                                    print(f"    [PID {pid}] Process")
+                    
+                    if len(lines) > 5:
+                        print(f"    ... and {len(lines) - 5} more process(es)")
+            else:
+                print_warning(f"  No VSCode server processes running")
+        else:
+            print_error(f"  Failed to check processes: {stderr}")
+        print()
+    
+    print(f"{Colors.BOLD}Summary:{Colors.RESET}")
+    print(f"  Hosts checked: {len(hosts)}")
+    print(f"  Hosts with running servers: {hosts_with_servers}/{len(hosts)}")
+    print(f"  Total running processes: {total_running}")
+    return 0 if hosts_with_servers > 0 else 1
+    return 0 if hosts_with_servers > 0 else 1
+
+
+def cmd_list_hosts(args: argparse.Namespace) -> int:
+    """List configured SSH hosts"""
+    ssh_manager = SSHManager()
+    
+    if not ssh_manager.hosts:
+        print_warning("No hosts found in SSH config")
+        return 1
+    
+    print_info(f"Configured SSH hosts ({len(ssh_manager.hosts)}):")
+    for host in ssh_manager.hosts:
+        print(f"\n  * {host.name}")
+        print(f"    {host.user}@{host.hostname}:{host.port}")
+        if host.identity_file:
+            print(f"    Key: {host.identity_file}")
+    return 0
+
+
+def cmd_list_keys(args: argparse.Namespace) -> int:
+    """List available SSH keys"""
+    ssh_dir = Path.home() / ".ssh"
+    
+    if not ssh_dir.exists():
+        print_warning("SSH directory not found")
+        return 1
+    
+    keys = []
+    for key_file in ssh_dir.glob("*.pub"):
+        private_key = ssh_dir / key_file.stem
+        if private_key.exists():
+            keys.append((key_file.stem, key_file, private_key))
+    
+    if not keys:
+        print_warning("No SSH keys found")
+        return 1
+    
+    print_info(f"Available SSH keys ({len(keys)}):")
+    for name, pub, priv in keys:
+        print(f"\n  [OK] {name}")
+        print(f"    Public:  {pub}")
+        print(f"    Private: {priv}")
+    return 0
+
+
+def cmd_setup_workspace(args: argparse.Namespace) -> int:
+    """Setup workspace directories on host(s)"""
+    ssh_manager, _, _ = init_managers()
+    hosts, err = get_host_or_all(args, ssh_manager)
+    if err:
+        return err
+    
+    workspace_base = CONFIG['workspace']['default_base_path']
+    workspace_pattern = CONFIG['workspace']['workspace_dir_pattern']
+    
+    print_operation_start("Setting up workspace", hosts)
+    success_count = 0
+    
+    for host in hosts:
+        workspace_dir = workspace_pattern.format(user=host.user)
+        workspace_path = f"{workspace_base}/{workspace_dir}"
+        
+        print_host_header(host)
+        print(f"  Workspace: {workspace_path}")
+        
+        setup_script = f"""
+mkdir -p {workspace_path}/.vscode-server
+mkdir -p {workspace_path}/cache
+ln -sf {workspace_path}/.vscode-server ~/.vscode-server 2>/dev/null || true
+ln -sf {workspace_path}/cache ~/.cache 2>/dev/null || true
+echo "Workspace setup complete"
+"""
+        
+        returncode, stdout, stderr = ssh_manager.run_command(host, setup_script, force_bash=True)
+        
+        if returncode == 0:
+            print_success("  Setup complete")
+            if stdout.strip():
+                for line in stdout.strip().split('\n'):
+                    print(f"    {line}")
+            success_count += 1
+        else:
+            print_error(f"  Setup failed: {stderr}")
+        print()
+    
+    print_summary("Setup", success_count, len(hosts))
+    return 0 if success_count == len(hosts) else 1
+
+
+def cmd_check_symlinks(args: argparse.Namespace) -> int:
+    """Check symlink status on host(s)"""
+    ssh_manager, _, _ = init_managers()
+    hosts, err = get_host_or_all(args, ssh_manager)
+    if err:
+        return err
+    
+    print_operation_start("Checking symlinks", hosts)
+    success_count = 0
+    
+    check_script = """
+for path in ~/.vscode-server ~/.vscode-server-insiders ~/.cache; do
+    if [ -L "$path" ]; then
+        target=$(readlink -f "$path")
+        echo "[SYMLINK] $path -> $target"
+    elif [ -d "$path" ]; then
+        echo "[DIRECTORY] $path"
+    else
+        echo "[NOT FOUND] $path"
+    fi
+done
+"""
+    
+    for host in hosts:
+        print_host_header(host)
+        returncode, stdout, stderr = ssh_manager.run_command(host, check_script, force_bash=True)
+        
+        if returncode == 0:
+            for line in stdout.strip().split('\n'):
+                print(f"  {line}")
+            success_count += 1
+        else:
+            print_error(f"  Check failed: {stderr}")
+        print()
+    
+    print_summary("Checked", success_count, len(hosts))
+    return 0 if success_count == len(hosts) else 1
+
+
+def cmd_update_settings(args: argparse.Namespace) -> int:
+    """Update VSCode settings.json for host(s)"""
+    ssh_manager = SSHManager()
+    
+    # If specific host provided, update just that one
+    # If 'all' or no host, update all hosts
+    hosts_to_update = []
+    
+    if args.host.lower() == 'all':
+        hosts_to_update = ssh_manager.hosts
+        print_info(f"Updating settings for all {len(hosts_to_update)} host(s)...")
+    elif args.host.lower() == 'show':
+        # Show current settings
+        if platform.system() == 'Windows':
+            settings_path = Path(os.path.expandvars(CONFIG['vscode']['settings_path_windows']))
+        elif platform.system() == 'Darwin':
+            settings_path = Path(os.path.expanduser(CONFIG['vscode']['settings_path_macos']))
+        else:
+            settings_path = Path(os.path.expanduser(CONFIG['vscode']['settings_path_linux']))
+        
+        if not settings_path.exists():
+            print_warning(f"Settings file not found: {settings_path}")
+            return 1
+        
+        try:
+            with open(settings_path, 'r', encoding='utf-8') as f:
+                content = f.read()
+                import re
+                content_no_comments = re.sub(r'//.*?$', '', content, flags=re.MULTILINE)
+                settings = json.loads(content_no_comments)
+            
+            print_info(f"VSCode settings: {settings_path}\n")
+            
+            if 'remote.SSH.serverInstallPath' in settings:
+                print_success("Server Install Paths (Legacy):")
+                for hostname, path in settings['remote.SSH.serverInstallPath'].items():
+                    print(f"  {hostname}: {path}")
+            else:
+                print_info("Server Install Paths: (none - using auto-detection)")
+            
+            print()
+            if 'remote.SSH.remotePlatform' in settings:
+                print_success("Remote Platforms:")
+                for hostname, platform_type in settings['remote.SSH.remotePlatform'].items():
+                    print(f"  {hostname}: {platform_type}")
+            else:
+                print_info("Remote Platforms: (none configured)")
+            
+            print()
+            if 'remote.SSH.localServerDownload' in settings:
+                print_info(f"Local Server Download: {settings['remote.SSH.localServerDownload']}")
+            
+            return 0
+        except Exception as e:
+            print_error(f"Failed to read settings: {e}")
+            return 1
+    else:
+        host = ssh_manager.get_host(args.host)
+        if host is None:
+            print_error(f"Host '{args.host}' not found in SSH config")
+            return 1
+        hosts_to_update = [host]
+    
+    # Determine settings path
+    if platform.system() == 'Windows':
+        settings_path = Path(os.path.expandvars(CONFIG['vscode']['settings_path_windows']))
+    elif platform.system() == 'Darwin':
+        settings_path = Path(os.path.expanduser(CONFIG['vscode']['settings_path_macos']))
+    else:
+        settings_path = Path(os.path.expanduser(CONFIG['vscode']['settings_path_linux']))
+    
+    if not settings_path.parent.exists():
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+    
+    # Load existing settings
+    settings = {}
+    if settings_path.exists():
+        try:
+            with open(settings_path, 'r', encoding='utf-8') as f:
+                content = f.read()
+                # Remove comments for JSON parsing
+                import re
+                content_no_comments = re.sub(r'//.*?$', '', content, flags=re.MULTILINE)
+                settings = json.loads(content_no_comments)
+        except Exception as e:
+            print_warning(f"Failed to parse existing settings: {e}, will merge carefully")
+            settings = {}
+    
+    # Initialize remote SSH settings if not present
+    if 'remote.SSH.serverInstallPath' not in settings:
+        settings['remote.SSH.serverInstallPath'] = {}
+    if 'remote.SSH.remotePlatform' not in settings:
+        settings['remote.SSH.remotePlatform'] = {}
+    
+    # Get platform info for each host
+    platform_detector = PlatformDetector(ssh_manager)
+    
+    updated_count = 0
+    for host in hosts_to_update:
+        print_info(f"\nProcessing {host.name}...")
+        
+        info = platform_detector.detect(host)
+        if not info:
+            print_warning(f"  Could not detect platform for {host.name}, skipping")
+            continue
+        
+        # Set platform to linux (all your hosts are Linux)
+        settings['remote.SSH.remotePlatform'][host.name] = 'linux'
+        
+        # Check if legacy server needed
+        is_legacy = False
+        if info.glibc_version and info.glibc_version.startswith('2.'):
+            try:
+                glibc_minor = int(info.glibc_version.split('.')[1])
+                if glibc_minor < 28:
+                    is_legacy = True
+            except:
+                pass
+        
+        if is_legacy:
+            # Use legacy server path
+            commit_id = CONFIG['legacy_servers']['glibc_2_22']['commit_id']
+            workspace_base = CONFIG['workspace']['default_base_path']
+            workspace_pattern = CONFIG['workspace']['workspace_dir_pattern']
+            workspace_dir = workspace_pattern.format(user=host.user)
+            server_path = f"{workspace_base}/{workspace_dir}/.vscode-server/bin/{commit_id}"
+            
+            settings['remote.SSH.serverInstallPath'][host.name] = server_path
+            settings['remote.SSH.localServerDownload'] = 'off'
+            
+            print_success(f"  ✓ Configured for legacy server (GLIBC {info.glibc_version})")
+            print(f"    Server path: {server_path}")
+        else:
+            # For modern hosts, remove any legacy paths and let VSCode auto-detect
+            if host.name in settings['remote.SSH.serverInstallPath']:
+                del settings['remote.SSH.serverInstallPath'][host.name]
+                print_success(f"  ✓ Configured for auto server detection (GLIBC {info.glibc_version})")
+            else:
+                print_success(f"  ✓ Already configured for auto detection (GLIBC {info.glibc_version})")
+        
+        updated_count += 1
+    
+    # Clean up empty objects
+    if not settings['remote.SSH.serverInstallPath']:
+        del settings['remote.SSH.serverInstallPath']
+    if not settings['remote.SSH.remotePlatform']:
+        del settings['remote.SSH.remotePlatform']
+    
+    # Write settings back
+    try:
+        with open(settings_path, 'w', encoding='utf-8') as f:
+            json.dump(settings, f, indent=2, ensure_ascii=False)
+        print()
+        print_success(f"Settings updated: {settings_path}")
+        print_success(f"Processed {updated_count}/{len(hosts_to_update)} host(s)")
+        
+        # Show what was configured
+        if 'remote.SSH.serverInstallPath' in settings and settings['remote.SSH.serverInstallPath']:
+            print()
+            print_info("Legacy server paths configured:")
+            for hostname, path in settings['remote.SSH.serverInstallPath'].items():
+                print(f"  {hostname}: {path}")
+        
+        return 0
+    except Exception as e:
+        print_error(f"Failed to write settings: {e}")
+        return 1
+
+
+def cmd_copy_key_to_host(args: argparse.Namespace) -> int:
+    """Copy SSH public key to remote host"""
+    ssh_manager = SSHManager()
+    host = ssh_manager.get_host(args.host)
+    
+    if host is None:
+        print_error(f"Host '{args.host}' not found in SSH config")
+        return 1
+    
+    # Determine which key to use
+    if args.key:
+        key_path = Path(args.key)
+    elif host.identity_file:
+        key_path = Path(os.path.expanduser(host.identity_file)).with_suffix('.pub')
+    else:
+        key_path = Path.home() / ".ssh" / "id_rsa.pub"
+    
+    if not key_path.exists():
+        print_error(f"Public key not found: {key_path}")
+        return 1
+    
+    # Read public key
+    try:
+        with open(key_path, 'r') as f:
+            public_key = f.read().strip()
+    except Exception as e:
+        print_error(f"Failed to read key: {e}")
+        return 1
+    
+    print_info(f"Copying key to {host.name}...")
+    
+    # Copy key to host
+    copy_script = f"""
+mkdir -p ~/.ssh
+chmod 700 ~/.ssh
+touch ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys
+if ! grep -q "{public_key}" ~/.ssh/authorized_keys; then
+    echo "{public_key}" >> ~/.ssh/authorized_keys
+    echo "Key added"
+else
+    echo "Key already exists"
+fi
+"""
+    
+    returncode, stdout, stderr = ssh_manager.run_command(host, copy_script, force_bash=True)
+    
+    if returncode == 0:
+        print_success(stdout.strip())
+        return 0
+    else:
+        print_error(f"Failed to copy key: {stderr}")
+        return 1
+
+
+def cmd_copy_keys_to_wsl(args: argparse.Namespace) -> int:
+    """Copy SSH keys from Windows to WSL"""
+    if platform.system() != 'Windows':
+        print_error("This command only works on Windows")
+        return 1
+    
+    win_ssh_dir = Path.home() / ".ssh"
+    
+    if not win_ssh_dir.exists():
+        print_error("Windows SSH directory not found")
+        return 1
+    
+    print_info("Copying SSH keys to WSL...")
+    
+    # Get WSL username
+    try:
+        result = subprocess.run(
+            ['wsl', 'whoami'],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+        if result.returncode != 0:
+            print_error("Failed to get WSL username")
+            return 1
+        wsl_user = result.stdout.strip()
+    except Exception as e:
+        print_error(f"Failed to access WSL: {e}")
+        return 1
+    
+    # Copy keys
+    for key_file in win_ssh_dir.glob("*"):
+        if key_file.is_file() and not key_file.name.endswith('.pub'):
+            wsl_path = f"/home/{wsl_user}/.ssh/{key_file.name}"
+            win_path = str(key_file).replace('\\', '/')
+            
+            copy_cmd = f"mkdir -p ~/.ssh && cp '{win_path}' '{wsl_path}' && chmod 600 '{wsl_path}'"
+            
+            result = subprocess.run(
+                ['wsl', 'bash', '-c', copy_cmd],
+                capture_output=True,
+                text=True
+            )
+            
+            if result.returncode == 0:
+                print_success(f"Copied {key_file.name}")
+            else:
+                print_warning(f"Failed to copy {key_file.name}")
+    
+    return 0
+
+
+def cmd_sync_config_to_wsl(args: argparse.Namespace) -> int:
+    """Sync SSH config from Windows to WSL"""
+    if platform.system() != 'Windows':
+        print_error("This command only works on Windows")
+        return 1
+    
+    win_config = Path.home() / ".ssh" / "config"
+    
+    if not win_config.exists():
+        print_error("Windows SSH config not found")
+        return 1
+    
+    print_info("Syncing SSH config to WSL...")
+    
+    try:
+        # Get WSL username
+        result = subprocess.run(
+            ['wsl', 'whoami'],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+        wsl_user = result.stdout.strip()
+        
+        # Copy config
+        win_path = str(win_config).replace('\\', '/')
+        wsl_path = f"/home/{wsl_user}/.ssh/config"
+        
+        copy_cmd = f"mkdir -p ~/.ssh && cp '{win_path}' '{wsl_path}' && chmod 644 '{wsl_path}'"
+        
+        result = subprocess.run(
+            ['wsl', 'bash', '-c', copy_cmd],
+            capture_output=True,
+            text=True
+        )
+        
+        if result.returncode == 0:
+            print_success("SSH config synced to WSL")
+            return 0
+        else:
+            print_error("Failed to sync config")
+            return 1
+    except Exception as e:
+        print_error(f"Sync failed: {e}")
+        return 1
+
+
+def cmd_fix_legacy_server(args: argparse.Namespace) -> int:
+    """Fix legacy server compatibility by creating symlinks from current
+    VSCode version to compatible legacy server"""
+    ssh_manager, platform_detector, vscode_manager = init_managers()
+    hosts, err = get_host_or_all(args, ssh_manager)
+    if err:
+        return err
+    
+    # Get current VSCode commit ID
+    current_commit = vscode_manager.get_commit_id()
+    legacy_commit = CONFIG['legacy_servers']['glibc_2_22']['commit_id']
+    
+    print_operation_start("Fixing legacy server compatibility", hosts)
+    print_info(f"Current VSCode commit: {current_commit}")
+    print_info(f"Legacy server commit: {legacy_commit}\n")
+    
+    fixed_count = 0
+    
+    for host in hosts:
+        print_host_header(host)
+        
+        # Detect platform
+        platform_info = platform_detector.detect(host)
+        if not platform_info:
+            print_error("  Could not detect platform")
+            print()
+            continue
+        
+        # Check if host needs legacy server (GLIBC < 2.28)
+        needs_legacy = False
+        if platform_info.glibc_version.startswith('2.'):
+            glibc_minor = int(platform_info.glibc_version.split('.')[1])
+            if glibc_minor < 28:
+                needs_legacy = True
+                msg = (f"  GLIBC {platform_info.glibc_version} detected "
+                       "- needs legacy server")
+                print_info(msg)
+        
+        if not needs_legacy:
+            msg = (f"  GLIBC {platform_info.glibc_version} "
+                   "- no fix needed")
+            print_success(msg)
+            fixed_count += 1
+            print()
+            continue
+        
+        # Check if legacy server exists
+        legacy_path = f"~/.vscode-server/bin/{legacy_commit}"
+        cmd = (f"test -d {legacy_path} && echo 'exists' || "
+               "echo 'missing'")
+        returncode, stdout, _ = ssh_manager.run_command(
+            host, cmd, force_bash=True)
+        
+        if stdout.strip() == 'missing':
+            print_warning(f"  Legacy server not found at {legacy_path}")
+            print_info("  Installing legacy server...")
+            if not vscode_manager.install_server(host, platform_info):
+                print_error("  Failed to install legacy server")
+                print()
+                continue
+        else:
+            print_success(f"  Legacy server found: {legacy_commit}")
+        
+        # Create or verify symlink from current version to legacy
+        if current_commit != legacy_commit:
+            current_path = f"~/.vscode-server/bin/{current_commit}"
+            
+            # Check if current version already exists
+            cmd = (f"test -e {current_path} && echo 'exists' || "
+                   "echo 'missing'")
+            returncode, stdout, _ = ssh_manager.run_command(
+                host, cmd, force_bash=True)
+            
+            if stdout.strip() == 'exists':
+                # Check if it's already a symlink to the right place
+                cmd = (f"test -L {current_path} && readlink "
+                       f"{current_path} || echo 'not-a-symlink'")
+                returncode, stdout, _ = ssh_manager.run_command(
+                    host, cmd, force_bash=True)
+                
+                if legacy_commit in stdout.strip():
+                    msg = (f"  Symlink already exists: {current_commit} "
+                           f"-> {legacy_commit}")
+                    print_success(msg)
+                    fixed_count += 1
+                else:
+                    msg = (f"  {current_commit} exists but is not a "
+                           "symlink to legacy server")
+                    print_warning(msg)
+                    print_info("  Removing and recreating as symlink...")
+                    cmd = (f"rm -rf {current_path} && "
+                           f"ln -s {legacy_commit} {current_path}")
+                    returncode, _, _ = ssh_manager.run_command(
+                        host, cmd, force_bash=True)
+                    
+                    if returncode == 0:
+                        msg = (f"  Created symlink: {current_commit} "
+                               f"-> {legacy_commit}")
+                        print_success(msg)
+                        fixed_count += 1
+                    else:
+                        print_error("  Failed to create symlink")
+            else:
+                # Create symlink
+                cmd = (f"cd ~/.vscode-server/bin && "
+                       f"ln -s {legacy_commit} {current_commit}")
+                returncode, _, _ = ssh_manager.run_command(
+                    host, cmd, force_bash=True)
+                
+                if returncode == 0:
+                    msg = (f"  Created symlink: {current_commit} "
+                           f"-> {legacy_commit}")
+                    print_success(msg)
+                    fixed_count += 1
+                else:
+                    print_error("  Failed to create symlink")
+        else:
+            msg = ("  Current version matches legacy version "
+                   "- no symlink needed")
+            print_info(msg)
+            fixed_count += 1
+        
+        print()
+    
+    print_summary("Fixed/verified", fixed_count, len(hosts))
+    return 0 if fixed_count == len(hosts) else 1
+
+
+def cmd_check_all(args: argparse.Namespace) -> int:
+    """Run all checks on all hosts (or specific host) in logical order"""
+    ssh_manager, platform_detector, vscode_manager = init_managers()
+    hosts, err = get_host_or_all(args, ssh_manager)
+    if err:
+        return err
+    
+    if len(hosts) == 1:
+        print_info(f"Running comprehensive checks on {hosts[0].name}...\n")
+    else:
+        print_info(f"Running comprehensive checks on all {len(hosts)} host(s)...\n")
+    
+    # Statistics
+    total_hosts = len(hosts)
+    connection_ok = 0
+    detection_ok = 0
+    server_verified = 0
+    symlinks_checked = 0
+    
+    # Process each host
+    for idx, host in enumerate(hosts, 1):
+        print(f"{Colors.BOLD}{'=' * 70}{Colors.RESET}")
+        print(f"{Colors.BOLD}[{idx}/{total_hosts}] {host.name}{Colors.RESET}")
+        print(f"{Colors.BOLD}{'=' * 70}{Colors.RESET}")
+        print(f"Connection: {host.user}@{host.hostname}:{host.port}\n")
+        
+        # 1. Test Connection
+        print(f"{Colors.CYAN}[1/4] Testing SSH Connection...{Colors.RESET}")
+        if ssh_manager.test_connection(host):
+            print_success("Connection successful")
+            connection_ok += 1
+        else:
+            print_error("Connection failed - skipping remaining checks")
+            print()
+            continue
+        print()
+        
+        # 2. Detect Platform
+        print(f"{Colors.CYAN}[2/4] Detecting Platform...{Colors.RESET}")
+        info = platform_detector.detect(host)
+        if info:
+            print_success("Platform detected:")
+            print(f"  OS: {info.os_name} {info.os_version}")
+            print(f"  GLIBC: {info.glibc_version}")
+            print(f"  Architecture: {info.architecture}")
+            print(f"  Kernel: {info.kernel}")
+            print(f"  Home: {info.home}")
+            print(f"  Shell: {info.shell}")
+            print(f"  Disk Available: {info.disk_available}")
+            print(f"  VSCode Servers: {info.vscode_servers}")
+            detection_ok += 1
+        else:
+            print_error("Platform detection failed")
+        print()
+        
+        # 3. Verify VSCode Server
+        print(f"{Colors.CYAN}[3/4] Verifying VSCode Server...{Colors.RESET}")
+        if vscode_manager.verify_server(host):
+            server_verified += 1
+        print()
+        
+        # 4. Check Symlinks
+        print(f"{Colors.CYAN}[4/4] Checking Symlinks...{Colors.RESET}")
+        check_script = """
+for path in ~/.vscode-server ~/.vscode-server-insiders ~/.cache; do
+    if [ -L "$path" ]; then
+        target=$(readlink -f "$path")
+        echo "[SYMLINK] $path -> $target"
+    elif [ -d "$path" ]; then
+        echo "[DIRECTORY] $path"
+    else
+        echo "[NOT FOUND] $path"
+    fi
+done
+"""
+        returncode, stdout, stderr = ssh_manager.run_command(host, check_script, force_bash=True)
+        if returncode == 0:
+            print(stdout)
+            symlinks_checked += 1
+        else:
+            print_error(f"Check failed: {stderr}")
+        print()
+    
+    # Summary
+    print(f"{Colors.BOLD}{'=' * 70}{Colors.RESET}")
+    print(f"{Colors.BOLD}COMPREHENSIVE CHECK SUMMARY{Colors.RESET}")
+    print(f"{Colors.BOLD}{'=' * 70}{Colors.RESET}")
+    print(f"Total Hosts: {total_hosts}")
+    print(f"  Connection Tests Passed: {connection_ok}/{total_hosts}")
+    print(f"  Platform Detections: {detection_ok}/{total_hosts}")
+    print(f"  VSCode Servers Verified: {server_verified}/{total_hosts}")
+    print(f"  Symlink Checks: {symlinks_checked}/{total_hosts}")
+    
+    if connection_ok == total_hosts and detection_ok == total_hosts and server_verified == total_hosts:
+        print(f"\n{Colors.GREEN}✓ All checks passed!{Colors.RESET}")
+        return 0
+    else:
+        print(f"\n{Colors.YELLOW}⚠ Some checks failed or incomplete{Colors.RESET}")
+        return 1
+
+
+# ============================================================================
+# Main Function
+# ============================================================================
+
+def main():
+    """Main entry point"""
+    
+    # Initialize signal handler
+    shutdown = GracefulShutdown()
+    
+    # Check if colors should be disabled
+    if not sys.stdout.isatty() or os.environ.get('NO_COLOR'):
+        Colors.disable()
+    
+    # Parse arguments
+    parser = argparse.ArgumentParser(
+        description=f'VSCode Remote SSH Manager v{VERSION} - Consolidated CLI Tool',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  %(prog)s check-all [HOST]           Run all checks (all hosts or specific)
+  %(prog)s test [HOST]                Test SSH connection
+  %(prog)s detect [HOST]              Detect platform information
+  %(prog)s install [HOST]             Install VSCode server
+  %(prog)s verify [HOST]              Verify VSCode server installation
+  %(prog)s test-readiness [HOST]      Test if ready for VSCode connection
+  %(prog)s check-node [HOST]          Check node binary health
+  %(prog)s check-running [HOST]       Check running VSCode servers
+  %(prog)s cleanup-servers [HOST]     Cleanup stale processes/files
+  %(prog)s setup-workspace [HOST]     Setup workspace directories
+  %(prog)s check-symlinks [HOST]      Check symlink status
+  %(prog)s fix-legacy-server [HOST]   Fix compatibility for old GLIBC
+  %(prog)s list-hosts                 List all configured SSH hosts
+  %(prog)s update-settings <TARGET>   Update settings (all|show|HOST)
+  %(prog)s copy-key-to-host <HOST>    Copy SSH key to specific host
+  %(prog)s copy-keys-to-wsl           Copy SSH keys to WSL
+  %(prog)s sync-config-to-wsl         Sync SSH config to WSL
+
+Configuration:
+  Create config.yaml in the same directory as this script.
+  See --help for default configuration structure.
+        """
+    )
+    
+    parser.add_argument('--version', action='version', version=f'%(prog)s {VERSION}')
+    parser.add_argument('--config', type=Path, help='Path to config file (default: ./config.yaml)')
+    parser.add_argument('--no-color', action='store_true', help='Disable colored output')
+    
+    subparsers = parser.add_subparsers(dest='command', help='Command to execute')
+    
+    # Check-all command
+    check_all_parser = subparsers.add_parser('check-all', help='Run all checks on host(s)')
+    check_all_parser.add_argument('host', nargs='?', default='all', help='Host name or "all" (default: all)')
+    
+    # Check-running command
+    check_running_parser = subparsers.add_parser('check-running', help='Check running VSCode server processes')
+    check_running_parser.add_argument('host', nargs='?', default='all', help='Host name or "all" (default: all)')
+    
+    # Test command
+    test_parser = subparsers.add_parser('test', help='Test SSH connection')
+    test_parser.add_argument('host', nargs='?', default='all', help='Host name or "all" (default: all)')
+    
+    # Detect command
+    detect_parser = subparsers.add_parser('detect', help='Detect platform information')
+    detect_parser.add_argument('host', nargs='?', default='all', help='Host name or "all" (default: all)')
+    
+    # Install command
+    install_parser = subparsers.add_parser('install', help='Install VSCode server')
+    install_parser.add_argument('host', nargs='?', default='all', help='Host name or "all" (default: all)')
+    
+    # Verify command
+    verify_parser = subparsers.add_parser('verify', help='Verify VSCode server')
+    verify_parser.add_argument('host', nargs='?', default='all', help='Host name or "all" (default: all)')
+    
+    # Test-readiness command
+    test_readiness_parser = subparsers.add_parser('test-readiness', help='Test if host is ready for VSCode connection')
+    test_readiness_parser.add_argument('host', nargs='?', default='all', help='Host name or "all" (default: all)')
+    
+    # Cleanup-servers command
+    cleanup_parser = subparsers.add_parser('cleanup-servers', help='Cleanup stale VSCode server processes and files')
+    cleanup_parser.add_argument('host', nargs='?', default='all', help='Host name from SSH config, or "all" for all hosts (default: all)')
+    
+    cleanup_parser.add_argument('host', nargs='?', default='all', help='Host name or "all" (default: all)')
+    
+    # Check-node command
+    check_node_parser = subparsers.add_parser('check-node', help='Check node binary health')
+    check_node_parser.add_argument('host', nargs='?', default='all', help='Host name or "all" (default: all)')
+    
+    # List-hosts command
+    subparsers.add_parser('list-hosts', help='List configured hosts')
+    
+    # List-keys command
+    subparsers.add_parser('list-keys', help='List available SSH keys')
+    
+    # Setup-workspace command
+    setup_parser = subparsers.add_parser('setup-workspace', help='Setup workspace directories')
+    setup_parser.add_argument('host', nargs='?', default='all', help='Host name or "all" (default: all)')
+    
+    # Check-symlinks command
+    check_parser = subparsers.add_parser('check-symlinks', help='Check symlink status')
+    check_parser.add_argument('host', nargs='?', default='all', help='Host name or "all" (default: all)')
+    
+    # Update-settings command
+    update_parser = subparsers.add_parser('update-settings', help='Update VSCode settings for host(s)')
+    update_parser.add_argument('host', nargs='?', default='all', help='Host name, "all", or "show" (default: all)')
+    
+    # Copy-key-to-host command
+    copy_key_parser = subparsers.add_parser('copy-key-to-host', help='Copy SSH key to host')
+    copy_key_parser.add_argument('host', nargs='?', default='all', help='Host name or "all" (default: all)')
+    copy_key_parser.add_argument('key', nargs='?', help='Path to public key (optional)')
+    
+    # Copy-keys-to-wsl command
+    subparsers.add_parser('copy-keys-to-wsl', help='Copy SSH keys to WSL')
+    
+    # Sync-config-to-wsl command
+    subparsers.add_parser('sync-config-to-wsl', help='Sync SSH config to WSL')
+    
+    # Fix-legacy-server command
+    fix_legacy_parser = subparsers.add_parser(
+        'fix-legacy-server',
+        help='Fix legacy server compatibility for hosts with old GLIBC')
+    fix_legacy_parser.add_argument(
+        'host', nargs='?', default='all',
+        help='Host name or "all" (default: all)')
+    
+    args = parser.parse_args()
+    
+    # Disable colors if requested
+    if args.no_color:
+        Colors.disable()
+    
+    # Load configuration
+    load_config(args.config)
+    
+    # Show help if no command
+    if not args.command:
+        parser.print_help()
+        return 0
+    
+    # Execute command
+    commands = {
+        'check-all': cmd_check_all,
+        'check-running': cmd_check_running,
+        'test-readiness': cmd_test_readiness,
+        'cleanup-servers': cmd_cleanup_servers,
+        'check-node': cmd_check_node,
+        'test': cmd_test,
+        'detect': cmd_detect,
+        'install': cmd_install,
+        'verify': cmd_verify,
+        'list-hosts': cmd_list_hosts,
+        'list-keys': cmd_list_keys,
+        'setup-workspace': cmd_setup_workspace,
+        'check-symlinks': cmd_check_symlinks,
+        'update-settings': cmd_update_settings,
+        'copy-key-to-host': cmd_copy_key_to_host,
+        'copy-keys-to-wsl': cmd_copy_keys_to_wsl,
+        'sync-config-to-wsl': cmd_sync_config_to_wsl,
+        'fix-legacy-server': cmd_fix_legacy_server,
+    }
+    
+    cmd_func = commands.get(args.command)
+    if cmd_func:
+        try:
+            return cmd_func(args)
+        except KeyboardInterrupt:
+            print("\n\nInterrupted by user")
+            return 130
+        except Exception as e:
+            print_error(f"Unexpected error: {e}")
+            if '--debug' in sys.argv:
+                import traceback
+                traceback.print_exc()
+            return 1
+    else:
+        print_error(f"Unknown command: {args.command}")
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

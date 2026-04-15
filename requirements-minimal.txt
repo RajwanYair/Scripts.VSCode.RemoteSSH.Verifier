@@ -1,0 +1,11 @@
+# VSCode SSH Manager - Consolidated CLI
+# 
+# Minimal dependencies for the single-file CLI tool
+# The tool works with Python stdlib only, but PyYAML provides better config support
+
+# Optional: YAML configuration support
+# If not installed, the tool uses default configuration
+PyYAML>=6.0
+
+# That's it! No other dependencies required.
+# The tool is designed to work with Python 3.7+ standard library.

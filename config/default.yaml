@@ -1,0 +1,252 @@
+# VSCode SSH Remote Verifier - Default Configuration
+# Version: 2.0.0
+# Updated: October 29, 2025
+
+# Application Settings
+app:
+  name: "VSCode SSH Remote Verifier"
+  version: "2.0.0"
+  log_level: "INFO" # DEBUG, INFO, WARNING, ERROR, CRITICAL
+
+# SSH Configuration
+ssh:
+  # SSH config file location (supports environment variables)
+  config_path: "${HOME}/.ssh/config" # Unix: ~/.ssh/config, Windows: %USERPROFILE%\.ssh\config
+
+  # SSH connection settings
+  connection:
+    timeout: 30 # seconds
+    retry_count: 3
+    retry_delay: 5 # seconds
+    connect_timeout: 10
+
+# VSCode Server Configuration
+vscode:
+  # Server versions
+  versions:
+    current: "latest" # For modern systems (GLIBC >= 2.28)
+    legacy_commit: "0ee08df0cf4527e40edc9aa28f4b5bd38bbff2b2" # VSCode 1.85.x for GLIBC < 2.28
+
+  # GLIBC version requirements
+  glibc:
+    min_version_for_current: "2.28"
+
+  # Server installation paths on remote hosts
+  remote_paths:
+    server_dir: "${HOME}/.vscode-server"
+    cli_dir: "${HOME}/.vscode-server/cli"
+    data_dir: "${HOME}/.vscode-server/data"
+    extensions_dir: "${HOME}/.vscode-server/extensions"
+
+  # VSCode settings file location (Windows)
+  settings_path: "${APPDATA}/Code/User/settings.json"
+
+  # VSCode Remote SSH settings (applied to settings.json)
+  remote_ssh_settings:
+    useExecServer: false
+    showLoginTerminal: true
+    useLocalServer: false
+    connectTimeout: 30
+    # Disable config files for compatibility with old wget/curl versions
+    # (prevents --no-config flag which old wget 1.14 doesn't support)
+    useCurlAndWgetConfigurationFiles: false
+
+  # Server startup test
+  startup:
+    timeout: 30 # seconds
+    test_command: "exit 0" # Simple command to test server functionality
+
+# Workspace Configuration
+workspace:
+  # Default base path for workspaces on remote hosts (NFS area)
+  # Examples: /nfs/site/disks, /data/workspaces, /scratch
+  default_base_path: "/nfs/site/disks"
+
+  # Workspace naming pattern - use {user} placeholder for username
+  # Examples:
+  #   "{user}_wa" results in: /nfs/site/disks/ryair_wa
+  #   "{user}_workspace" results in: /nfs/site/disks/ryair_workspace
+  workspace_dir_pattern: "{user}_wa"
+
+  # Per-host workspace path overrides (optional)
+  # Use this to specify different paths for specific hosts
+  host_overrides:
+    # Examples:
+    # SC8: "/nfs/site/disks/ryair_wa"
+    # ZSC28: "/nfs/site/disks/ryair_wa01"
+    # host3: "/data/workspaces/ryair"
+
+  # Auto-detect workspace directories
+  # If enabled, will search for existing directories matching pattern
+  auto_detect: true
+
+  # Common workspace directory suffixes to check
+  # Script will try: {user}_wa, {user}_wa01, {user}_wa02, {user}_workspace
+  auto_detect_suffixes:
+    - "_wa"
+    - "_wa01"
+    - "_wa02"
+    - "_workspace"
+    - "_work"
+
+  # Workspace subdirectory structure (created automatically)
+  subdirs:
+    - ".vscode-server"
+    - "workspace"
+    - "projects"
+    - "cache"
+
+  # Symlink management
+  symlinks:
+    enabled: true
+    # Map home directory paths to NFS locations
+    # {WORKSPACE_PATH} will be replaced with actual workspace path
+    # {HOME} will be replaced with remote home directory
+    mappings:
+      - source: "{HOME}/.vscode-server"
+        target: "{WORKSPACE_PATH}/.vscode-server"
+      - source: "{HOME}/.cache"
+        target: "{WORKSPACE_PATH}/cache"
+      - source: "{HOME}/workspace"
+        target: "{WORKSPACE_PATH}/workspace"
+
+    # Backup existing directories before creating symlinks
+    backup_existing: true
+
+    # Backup suffix
+    backup_suffix: ".backup.{timestamp}"
+
+# Platform Detection
+platforms:
+  # Platform-specific GLIBC version detection commands
+  detect_commands:
+    linux: "ldd --version | head -n1"
+    sunos: "ldd --version 2>/dev/null || echo 'SunOS (no GLIBC)'"
+
+  # Supported platforms and their handling
+  supported:
+    - name: "Linux"
+      check_glibc: true
+      shell: "bash"
+    - name: "SunOS"
+      check_glibc: false # SunOS doesn't use GLIBC
+      shell: "bash"
+      legacy_server: true # Always use legacy server
+
+# Shell Configuration
+shell:
+  # Supported shells (auto-detected)
+  supported: ["bash", "sh", "tcsh", "csh", "ksh", "zsh"]
+
+  # Shell-specific profile files
+  profiles:
+    bash: [".bashrc", ".bash_profile", ".profile"]
+    tcsh: [".tcshrc", ".cshrc"]
+    csh: [".cshrc"]
+    zsh: [".zshrc", ".zprofile"]
+    ksh: [".kshrc", ".profile"]
+
+# Verification Settings
+verification:
+  # What to verify
+  checks:
+    - "ssh_connectivity"
+    - "os_detection"
+    - "glibc_version"
+    - "server_installation"
+    - "server_startup"
+    - "symlinks"
+    - "workspace_access"
+
+  # Verification behavior
+  fail_fast: false # Continue checking all hosts even if one fails
+  parallel: false # Process hosts sequentially (set true for parallel)
+  max_parallel: 5 # Maximum parallel host checks
+
+# GUI Configuration
+gui:
+  desktop:
+    enabled: true
+    theme: "clam" # Tkinter theme: clam, alt, default, classic
+    width: 1000
+    height: 700
+
+    # GUI operation timeouts (seconds)
+    timeouts:
+      system_theme_detect: 1
+      ssh_test_connection: 15
+      ssh_copy_key: 60
+      server_deploy: 30
+
+  web:
+    enabled: true
+    host: "127.0.0.1"
+    port: 8080
+    debug: false
+    auto_open_browser: true
+
+# Logging Configuration
+logging:
+  # Log file location
+  log_file: "${HOME}/vscode-ssh-verifier.log" # null to disable file logging
+
+  # Log format
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+  date_format: "%Y-%m-%d %H:%M:%S"
+
+  # Rotation settings
+  max_size: 10485760 # 10 MB
+  backup_count: 5
+
+  # What to log
+  console: true
+  file: true
+
+# Performance Settings
+performance:
+  # Caching
+  cache:
+    enabled: true
+    ttl: 3600 # Cache TTL in seconds (1 hour)
+
+  # Concurrency
+  max_workers: 10 # For parallel operations
+
+# Network Configuration (following spec - no hard-coded proxies)
+network:
+  # Proxy configuration (use environment variables)
+  proxy:
+    enabled: false # Set to true to enable proxy support
+    http: "${HTTP_PROXY}" # From environment
+    https: "${HTTPS_PROXY}" # From environment
+    no_proxy: "${NO_PROXY}" # Bypass list
+
+  # Auto-detect proxy
+  auto_detect: true
+
+  # Prefer direct connection
+  prefer_direct: true
+
+  # Connection test URLs
+  test_urls:
+    - "https://update.code.visualstudio.com"
+    - "https://github.com"
+
+# Feature Flags
+features:
+  auto_fix: true # Automatically fix detected issues
+  backup_before_fix: true # Backup before making changes
+  update_vscode_settings: true # Update VSCode settings.json
+  create_workspaces: true # Create workspace directories automatically
+
+# Host Filtering
+hosts:
+  # Specific hosts to process (empty = all)
+  include: [] # e.g., ["host1", "host2"]
+
+  # Hosts to skip
+  exclude: [] # e.g., ["broken-host"]
+
+  # Pattern matching
+  include_pattern: "" # Regex pattern
+  exclude_pattern: "" # Regex pattern

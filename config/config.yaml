@@ -1,0 +1,27 @@
+# VSCode SSH Manager Configuration
+# Simple YAML configuration for vscode-ssh-cli
+
+# Workspace configuration for remote servers
+workspace:
+  # Base path where workspace directories are created
+  default_base_path: /nfs/site/disks
+
+  # Pattern for workspace directory names ({user} will be replaced)
+  workspace_dir_pattern: "{user}_wa"
+
+# VSCode settings paths for different platforms
+vscode:
+  settings_path_windows: "%APPDATA%/Code/User/settings.json"
+  settings_path_linux: "~/.config/Code/User/settings.json"
+  settings_path_macos: "~/Library/Application Support/Code/User/settings.json"
+
+# Legacy server configuration for old GLIBC systems (e.g., SC8)
+legacy_servers:
+  # For systems with GLIBC < 2.28 (e.g., 2.22)
+  # Using VS Code 1.79.2 (Node 16) which is definitely compatible with older GLIBC
+  # 1.85.1 (Node 18) seems to require GLIBC 2.28 in some builds despite docs saying otherwise
+  glibc_2_22:
+    commit_id: "695af097c7bd098fbf017ce3ac85e09bbc5dda06"
+    version: "1.79.2"
+    node_version: "v16.17.1"
+    download_url: "https://update.code.visualstudio.com/commit:{commit_id}/server-linux-x64/stable"

@@ -1,0 +1,102 @@
+# Docker ignore file for VSCode Remote SSH Manager
+# Excludes files that shouldn't be in Docker images
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual environments
+venv/
+ENV/
+env/
+.venv
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Testing
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage/
+*.cover
+.hypothesis/
+.tox/
+
+# Documentation build
+docs/_build/
+site/
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+
+# Logs
+*.log
+logs/
+
+# Git
+.git/
+.gitignore
+.gitattributes
+
+# CI/CD
+.github/
+.gitlab-ci.yml
+.travis.yml
+
+# Archive and backups
+archive/
+*.bak
+*.backup
+*.old
+*~
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+
+# Local configuration (sensitive)
+.env
+.env.local
+*.local.yaml
+*.local.yml
+local_config/
+
+# SSH keys (NEVER include in image)
+*.pem
+*.key
+id_rsa*
+id_dsa*
+id_ecdsa*
+id_ed25519*
+
+# Development files
+README-*.md
+CONSOLIDATION-*.md
+ENHANCEMENT-*.md
+IMPLEMENTATION-*.md
+PRODUCTION-*.md
+PROJECT_SPEC_PROMPT.md
+VERIFICATION-*.md
+
+# Docker files themselves
+Dockerfile*
+docker-compose*.yml
+.dockerignore
+
+# OS files
+Thumbs.db
+desktop.ini

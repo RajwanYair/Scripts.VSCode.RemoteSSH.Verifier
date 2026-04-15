@@ -1,0 +1,115 @@
+version: '3.8'
+
+services:
+  # Web GUI service
+  web-gui:
+    build:
+      context: .
+      target: production
+    container_name: vscode-ssh-manager-web
+    ports:
+      - "8000:8000"
+    volumes:
+      # Mount SSH config and keys (read-only for security)
+      - ~/.ssh:/home/appuser/.ssh:ro
+      # Mount config directory for persistence
+      - ./config:/app/config
+      # Optional: mount logs directory
+      - ./logs:/app/logs
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=INFO
+    restart: unless-stopped
+    networks:
+      - vscode-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 5s
+
+  # Development service with hot reload
+  dev:
+    build:
+      context: .
+      target: development
+    container_name: vscode-ssh-manager-dev
+    ports:
+      - "8000:8000"
+    volumes:
+      # Mount source for hot reload
+      - ./src:/app/src
+      - ./config:/app/config
+      - ./tests:/app/tests
+      - ~/.ssh:/home/appuser/.ssh:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=DEBUG
+      - FLASK_ENV=development
+      - FASTAPI_ENV=development
+    command: python vscode-ssh-manager --web --host 0.0.0.0 --port 8000 --debug
+    networks:
+      - vscode-network
+    profiles:
+      - dev
+
+  # CLI service for batch operations
+  cli:
+    build:
+      context: .
+      target: cli
+    container_name: vscode-ssh-manager-cli
+    volumes:
+      - ~/.ssh:/home/appuser/.ssh:ro
+      - ./config:/app/config:ro
+    networks:
+      - vscode-network
+    profiles:
+      - cli
+    # Override with specific commands
+    # docker-compose run cli list-hosts
+
+  # Testing service
+  test:
+    build:
+      context: .
+      target: testing
+    container_name: vscode-ssh-manager-test
+    volumes:
+      - ./tests:/app/tests
+      - ./src:/app/src
+      - ./coverage:/app/coverage
+    environment:
+      - PYTHONUNBUFFERED=1
+    command: pytest tests/ -v --cov=src --cov-report=html --cov-report=term
+    networks:
+      - vscode-network
+    profiles:
+      - test
+
+  # Reverse proxy (optional, for production)
+  nginx:
+    image: nginx:alpine
+    container_name: vscode-ssh-manager-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+    depends_on:
+      - web-gui
+    networks:
+      - vscode-network
+    restart: unless-stopped
+    profiles:
+      - production
+
+networks:
+  vscode-network:
+    driver: bridge
+
+volumes:
+  config-data:
+  logs-data:

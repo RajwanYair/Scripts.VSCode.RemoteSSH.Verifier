@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+VSCode Remote SSH Manager - Unified Entry Point
+
+Enterprise-grade VSCode Remote SSH management tool with multiple interfaces.
+Supports Windows, Linux, macOS, and WSL environments.
+
+SINGLE ENTRY POINT FOR ALL FUNCTIONALITY:
+- CLI: Command-line interface for automation and scripting
+- Desktop GUI: Tkinter-based interface for local management
+- Web GUI: Browser-based interface for remote access
+
+Version: 2.0.0
+Following Universal Project Enhancement Specification v11.0.0
+
+Usage:
+    vscode-ssh-manager                    # Launch desktop GUI (default)
+    vscode-ssh-manager --gui              # Launch desktop GUI
+    vscode-ssh-manager --web              # Launch web GUI
+    vscode-ssh-manager --cli COMMAND      # Run CLI command
+    vscode-ssh-manager --help             # Show help
+    vscode-ssh-manager --version          # Show version
+
+Examples:
+    # Desktop GUI (default)
+    vscode-ssh-manager
+    
+    # Web GUI on custom port
+    vscode-ssh-manager --web --port 8080
+    
+    # CLI: Verify all hosts
+    vscode-ssh-manager --cli verify
+    
+    # CLI: Test specific host
+    vscode-ssh-manager --cli test my-host
+    
+    # CLI: Copy SSH keys from Windows to WSL
+    vscode-ssh-manager --cli copy-keys-to-wsl
+"""
+
+import sys
+import os
+import argparse
+from pathlib import Path
+
+# Fix Windows console encoding for Unicode support
+if sys.platform == 'win32':
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+        sys.stderr.reconfigure(encoding='utf-8')
+    except AttributeError:
+        # Python < 3.7
+        import codecs
+        sys.stdout = codecs.getwriter('utf-8')(sys.stdout.buffer, 'strict')
+        sys.stderr = codecs.getwriter('utf-8')(sys.stderr.buffer, 'strict')
+    # Also set console code page to UTF-8
+    os.system('chcp 65001 >nul 2>&1')
+
+# Add project root to Python path
+PROJECT_ROOT = Path(__file__).parent.resolve()
+sys.path.insert(0, str(PROJECT_ROOT))
+
+
+
+def get_version():
+    """Get version from VERSION file."""
+    version_file = PROJECT_ROOT / 'VERSION'
+    if version_file.exists():
+        return version_file.read_text().strip()
+    return '2.0.0'
+
+
+def main():
+    """Main entry point with command routing and signal handling."""
+    parser = argparse.ArgumentParser(
+        description='VSCode Remote SSH Manager v{} - Cross-Platform SSH Management'.format(get_version()),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  %(prog)s                              Launch desktop GUI (default)
+  %(prog)s --gui                        Launch desktop GUI
+  %(prog)s --web --port 8080            Launch web GUI on port 8080
+  
+  # Connection Testing
+  %(prog)s --cli test my-host           Test SSH connection to specific host
+  %(prog)s --cli detect my-host         Detect platform information
+  
+  # VSCode Server Management
+  %(prog)s --cli install my-host        Install VSCode server on host
+  %(prog)s --cli verify my-host         Verify VSCode server installation
+  %(prog)s --cli verify-all             Verify all configured hosts
+  %(prog)s --cli remove-server my-host  Remove VSCode server from host
+  
+  # Workspace & Configuration
+  %(prog)s --cli setup-workspace host   Setup workspace directory structure
+  %(prog)s --cli check-symlinks host    Check symlink status
+  %(prog)s --cli update-settings host   Update VSCode settings.json
+  
+  # SSH Key Management
+  %(prog)s --cli list-keys              List available SSH keys
+  %(prog)s --cli generate-key my-key    Generate new SSH key pair
+  %(prog)s --cli copy-key-to-host host  Copy SSH public key to remote host
+  
+  # Cross-Platform Operations
+  %(prog)s --cli copy-keys-to-wsl       Copy SSH keys from Windows to WSL
+  %(prog)s --cli copy-keys-from-wsl     Copy SSH keys from WSL to Windows
+  %(prog)s --cli sync-config-to-wsl     Sync SSH config to WSL
+  %(prog)s --cli sync-config-from-wsl   Sync SSH config from WSL
+  
+  # Host Management
+  %(prog)s --cli list-hosts             List all configured SSH hosts
+  
+Documentation:
+  README:      ./README.md
+  Quick Start: ./docs/QUICK-START.md
+  Full Docs:   ./docs/
+        """
+    )
+    
+    # Mode selection
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        '--gui',
+        action='store_true',
+        help='Launch desktop GUI (Tkinter) - default if no mode specified'
+    )
+    mode_group.add_argument(
+        '--web',
+        action='store_true',
+        help='Launch web GUI (browser-based interface)'
+    )
+    mode_group.add_argument(
+        '--cli',
+        action='store_true',
+        help='Run in CLI mode for automation and scripting'
+    )
+    
+    # Web GUI options
+    parser.add_argument(
+        '--host',
+        default='127.0.0.1',
+        help='Host to bind web server to (default: 127.0.0.1, use 0.0.0.0 for external access)'
+    )
+    parser.add_argument(
+        '--port',
+        type=int,
+        default=8000,
+        help='Port for web server (default: 8000)'
+    )
+    parser.add_argument(
+        '--debug',
+        action='store_true',
+        help='Enable debug mode with verbose logging and stack traces'
+    )
+    
+    # CLI command and arguments
+    parser.add_argument(
+        'command',
+        nargs='?',
+        help='CLI command: test, detect, install, verify, verify-all, remove-server, setup-workspace, '
+             'check-symlinks, update-settings, list-hosts, list-keys, generate-key, copy-key-to-host, '
+             'copy-keys-to-wsl, copy-keys-from-wsl, sync-config-to-wsl, sync-config-from-wsl'
+    )
+    parser.add_argument(
+        'args',
+        nargs='*',
+        help='Arguments for CLI command'
+    )
+    
+    # General options
+    parser.add_argument(
+        '--version',
+        action='version',
+        version='VSCode Remote SSH Manager v{}'.format(get_version())
+    )
+    
+    args = parser.parse_args()
+    
+    # Initialize signal handler for graceful shutdown
+    try:
+        from src.core.signal_handler import get_shutdown_handler
+        shutdown = get_shutdown_handler()
+        
+        # Register cleanup callback
+        def cleanup():
+            pass  # Individual components handle their own cleanup
+        
+        shutdown.register_cleanup(cleanup)
+    except ImportError:
+        # Signal handler not available, continue without it
+        if args.debug:
+            print("Warning: Signal handler not available", file=sys.stderr)
+    
+    # Route to appropriate interface
+    try:
+        if args.cli:
+            # CLI mode
+            from src.cli.cli_manager import run_cli
+            
+            if not args.command:
+                print("Error: No CLI command specified", file=sys.stderr)
+                print("\nAvailable commands:", file=sys.stderr)
+                print("  verify [HOST...]       - Verify and fix VSCode servers")
+                print("  test HOST              - Test SSH connection")
+                print("  detect HOST            - Detect platform information")
+                print("  install HOST           - Install VSCode server")
+                print("  list-hosts             - List configured SSH hosts")
+                print("  status [HOST...]       - Show host status")
+                print("  copy-keys-to-wsl       - Copy SSH keys from Windows to WSL")
+                print("  copy-keys-from-wsl     - Copy SSH keys from WSL to Windows")
+                print("\nUse --help for more information")
+                return 1
+            
+            return run_cli(args.command, args.args)
+            
+        elif args.web:
+            # Web GUI mode
+            from src.gui.web_gui import launch_web_gui
+            
+            print(f"Starting VSCode SSH Manager Web Interface v{get_version()}")
+            print(f"URL: http://{args.host}:{args.port}")
+            print("Press Ctrl+C to stop the server\n")
+            
+            return launch_web_gui(host=args.host, port=args.port, debug=args.debug)
+            
+        else:
+            # Desktop GUI mode (default)
+            from src.gui.desktop_gui import launch_gui
+            
+            if args.debug:
+                print(f"Launching VSCode SSH Manager Desktop GUI v{get_version()}...")
+            
+            return launch_gui()
+            
+    except ImportError as e:
+        print(f"\nError: Missing dependency - {e}", file=sys.stderr)
+        print("\nPlease install required packages:", file=sys.stderr)
+        print(f"  pip install -r requirements.txt", file=sys.stderr)
+        return 1
+    
+    except Exception as e:
+        print(f"\nUnexpected error: {e}", file=sys.stderr)
+        if args.debug:
+            import traceback
+            traceback.print_exc()
+        return 1
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\n\nShutdown requested by user... exiting")
+        sys.exit(130)  # Standard exit code for SIGINT
+    except Exception as e:
+        print(f"\nFatal error: {e}", file=sys.stderr)
+        if '--debug' in sys.argv:
+            import traceback
+            traceback.print_exc()
+        sys.exit(1)
+
