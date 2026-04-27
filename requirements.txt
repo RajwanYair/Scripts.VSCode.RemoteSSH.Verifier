@@ -162,10 +162,10 @@ Pillow>=10.1.0
 pillow-heif>=0.13.0
 
 # Multi-format image I/O
-imageio>=2.31.0
+imageio>=2.37.3
 
 # Video I/O with FFmpeg (requires FFmpeg installed)
-imageio[ffmpeg]>=2.31.0
+imageio[ffmpeg]>=2.37.3
 
 # Image hashing for duplicate detection
 # PREFER PIP: Not available in most apt repositories
