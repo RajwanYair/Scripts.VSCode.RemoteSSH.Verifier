@@ -111,7 +111,7 @@ websockets>=12.0
 python-multipart>=0.0.6
 
 # Async file operations
-aiofiles>=23.2.1
+aiofiles>=25.1.0
 
 # Type extensions for older Python
 typing-extensions>=4.8.0
