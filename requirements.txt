@@ -58,7 +58,7 @@ psutil>=5.9.0
 # HTTP Requests (for webhooks, notifications, package downloads)
 # APT ALTERNATIVE: sudo apt install python3-requests
 requests>=2.31.0
-urllib3>=2.0.0,<3.0.0
+urllib3>=2.6.3,<3.0.0
 
 # Path handling (built-in Python 3.4+, but listed for completeness)
 pathlib>=1.0.0 ; python_version < "3.4"
